@@ -1,0 +1,17 @@
+{
+  "package_manager": "pip",
+  "commands": {
+    "build_command": null,
+    "start_command": "python manage.py runserver",
+    "install_command": null,
+    "test_command": null,
+    "dev_command": null
+  },
+  "port": {
+    "port": 8000,
+    "detected_from": "default"
+  },
+  "node_version": null,
+  "python_version": null,
+  "build_output_dir": null
+}
