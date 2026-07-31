@@ -1,0 +1,259 @@
+name: CMS 2024 CCM adoption analysis
+
+on:
+  push:
+    branches:
+      - analysis/cms-2024-ccm-adoption
+  workflow_dispatch:
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade requests
+      - name: Calculate 2024 CCM adoption
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          import time
+          from collections import defaultdict
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          import requests
+          from requests.adapters import HTTPAdapter
+          from urllib3.util.retry import Retry
+
+          PROVIDER_UUID = "4d0b2df0-1e99-4db7-a574-a571d99217f1"
+          PROVIDER_SERVICE_UUID = "92396110-2aed-4d63-a6a2-5d6207d46a29"
+          API = "https://data.cms.gov/data-api/v1/dataset/{uuid}/data"
+          PAGE_SIZE = 5000
+
+          PHYSICIAN_TYPES = [
+              "General Practice",
+              "Family Practice",
+              "Internal Medicine",
+              "Geriatric Medicine",
+          ]
+          NPP_TYPES = ["Nurse Practitioner", "Physician Assistant"]
+          PROVIDER_TYPES = PHYSICIAN_TYPES + NPP_TYPES
+          CCM_CODES = ["99490", "99439", "99487", "99489", "99491", "99437"]
+
+          session = requests.Session()
+          retry = Retry(
+              total=8,
+              connect=8,
+              read=8,
+              status=8,
+              backoff_factor=1.0,
+              status_forcelist=(429, 500, 502, 503, 504),
+              allowed_methods=frozenset(["GET"]),
+          )
+          session.mount("https://", HTTPAdapter(max_retries=retry, pool_connections=12, pool_maxsize=12))
+          session.headers.update({"User-Agent": "CMS-CCM-adoption-research/1.0"})
+
+          def unpack(payload):
+              if isinstance(payload, list):
+                  return payload
+              if isinstance(payload, dict):
+                  for key in ("data", "results", "items"):
+                      value = payload.get(key)
+                      if isinstance(value, list):
+                          return value
+              raise RuntimeError(f"Unexpected CMS response type: {type(payload)}")
+
+          def discover_projection(uuid, filters):
+              candidates = [
+                  {"column": "Rndrng_NPI"},
+                  {"columns": "Rndrng_NPI"},
+                  {"fields": "Rndrng_NPI"},
+                  {"select": "Rndrng_NPI"},
+                  {"column[]": "Rndrng_NPI"},
+                  {"fields[]": "Rndrng_NPI"},
+              ]
+              base = {"size": 1, "offset": 0}
+              for field, value in filters.items():
+                  base[f"filter[{field}]"] = value
+              for candidate in candidates:
+                  params = dict(base)
+                  params.update(candidate)
+                  try:
+                      response = session.get(API.format(uuid=uuid), params=params, timeout=90)
+                      if response.status_code != 200:
+                          continue
+                      rows = unpack(response.json())
+                      if rows and set(rows[0].keys()) == {"Rndrng_NPI"}:
+                          print(f"Projection supported with {candidate}")
+                          return candidate
+                  except Exception:
+                      continue
+              print("Projection parameter not detected; API will return full rows.")
+              return {}
+
+          projection_provider = discover_projection(
+              PROVIDER_UUID,
+              {"Rndrng_Prvdr_Type": "Family Practice", "Rndrng_Prvdr_Ent_Cd": "I"},
+          )
+          projection_service = discover_projection(
+              PROVIDER_SERVICE_UUID,
+              {
+                  "Rndrng_Prvdr_Type": "Family Practice",
+                  "Rndrng_Prvdr_Ent_Cd": "I",
+                  "HCPCS_Cd": "99490",
+              },
+          )
+
+          def fetch_npis(uuid, filters, projection):
+              npis = set()
+              offset = 0
+              page = 0
+              while True:
+                  params = {"size": PAGE_SIZE, "offset": offset}
+                  for field, value in filters.items():
+                      params[f"filter[{field}]"] = value
+                  params.update(projection)
+                  response = session.get(API.format(uuid=uuid), params=params, timeout=180)
+                  response.raise_for_status()
+                  rows = unpack(response.json())
+                  for row in rows:
+                      npi = row.get("Rndrng_NPI")
+                      if npi:
+                          npis.add(str(npi))
+                  page += 1
+                  if page % 10 == 0 or len(rows) < PAGE_SIZE:
+                      print(f"{filters}: page={page}, rows={len(rows)}, unique_npis={len(npis)}")
+                  if len(rows) < PAGE_SIZE:
+                      break
+                  offset += PAGE_SIZE
+                  time.sleep(0.05)
+              return npis
+
+          denominator_sets = {}
+          print("Fetching denominator NPIs from the 2024 provider-level file...")
+          with ThreadPoolExecutor(max_workers=3) as executor:
+              futures = {
+                  executor.submit(
+                      fetch_npis,
+                      PROVIDER_UUID,
+                      {"Rndrng_Prvdr_Type": provider_type, "Rndrng_Prvdr_Ent_Cd": "I"},
+                      projection_provider,
+                  ): provider_type
+                  for provider_type in PROVIDER_TYPES
+              }
+              for future in as_completed(futures):
+                  provider_type = futures[future]
+                  denominator_sets[provider_type] = future.result()
+                  print(f"DENOM {provider_type}: {len(denominator_sets[provider_type]):,}")
+
+          numerator_by_type_code = defaultdict(dict)
+          print("Fetching CCM-billing NPIs from the 2024 provider-and-service file...")
+          tasks = []
+          with ThreadPoolExecutor(max_workers=4) as executor:
+              for provider_type in PROVIDER_TYPES:
+                  for code in CCM_CODES:
+                      future = executor.submit(
+                          fetch_npis,
+                          PROVIDER_SERVICE_UUID,
+                          {
+                              "Rndrng_Prvdr_Type": provider_type,
+                              "Rndrng_Prvdr_Ent_Cd": "I",
+                              "HCPCS_Cd": code,
+                          },
+                          projection_service,
+                      )
+                      tasks.append((future, provider_type, code))
+              for future, provider_type, code in tasks:
+                  numerator_by_type_code[provider_type][code] = future.result()
+                  print(
+                      f"NUM {provider_type} {code}: "
+                      f"{len(numerator_by_type_code[provider_type][code]):,}"
+                  )
+
+          numerator_sets = {}
+          for provider_type in PROVIDER_TYPES:
+              combined = set()
+              for code in CCM_CODES:
+                  combined |= numerator_by_type_code[provider_type][code]
+              numerator_sets[provider_type] = combined
+
+          def aggregate(types):
+              denom = set()
+              numer = set()
+              for provider_type in types:
+                  denom |= denominator_sets[provider_type]
+                  numer |= numerator_sets[provider_type]
+              numer &= denom
+              return {
+                  "denominator_unique_npis": len(denom),
+                  "ccm_billing_unique_npis": len(numer),
+                  "adoption_percent": round(100 * len(numer) / len(denom), 4) if denom else None,
+              }
+
+          by_type = {}
+          for provider_type in PROVIDER_TYPES:
+              denom = denominator_sets[provider_type]
+              numer = numerator_sets[provider_type] & denom
+              by_type[provider_type] = {
+                  "denominator_unique_npis": len(denom),
+                  "ccm_billing_unique_npis": len(numer),
+                  "adoption_percent": round(100 * len(numer) / len(denom), 4) if denom else None,
+                  "code_specific_unique_npis": {
+                      code: len(numerator_by_type_code[provider_type][code] & denom)
+                      for code in CCM_CODES
+                  },
+              }
+
+          result = {
+              "year": 2024,
+              "definition": {
+                  "denominator": "Unique individual NPIs in the CMS 2024 Medicare Physician & Other Practitioners by Provider file whose primary claim-derived provider type is General Practice, Family Practice, Internal Medicine, Geriatric Medicine, Nurse Practitioner, or Physician Assistant.",
+                  "numerator": "Unique denominator NPIs with at least one publicly reported provider-service row for CPT 99490, 99439, 99487, 99489, 99491, or 99437 in the CMS 2024 provider-and-service file.",
+                  "suppression": "Provider-service rows representing fewer than 11 beneficiaries are suppressed, so numerator and adoption percentages are lower-bound public-file estimates.",
+              },
+              "all_primary_care_clinicians": aggregate(PROVIDER_TYPES),
+              "primary_care_physicians": aggregate(PHYSICIAN_TYPES),
+              "nurse_practitioners_and_physician_assistants": aggregate(NPP_TYPES),
+              "by_provider_type": by_type,
+          }
+
+          with open("cms_2024_ccm_adoption.json", "w", encoding="utf-8") as f:
+              json.dump(result, f, indent=2)
+
+          with open("cms_2024_ccm_adoption.csv", "w", newline="", encoding="utf-8") as f:
+              writer = csv.writer(f)
+              writer.writerow(["group", "denominator_unique_npis", "ccm_billing_unique_npis", "adoption_percent"])
+              for group, values in [
+                  ("All primary-care clinicians", result["all_primary_care_clinicians"]),
+                  ("Primary-care physicians", result["primary_care_physicians"]),
+                  ("NPs and PAs", result["nurse_practitioners_and_physician_assistants"]),
+              ]:
+                  writer.writerow([
+                      group,
+                      values["denominator_unique_npis"],
+                      values["ccm_billing_unique_npis"],
+                      values["adoption_percent"],
+                  ])
+              for provider_type, values in by_type.items():
+                  writer.writerow([
+                      provider_type,
+                      values["denominator_unique_npis"],
+                      values["ccm_billing_unique_npis"],
+                      values["adoption_percent"],
+                  ])
+
+          print("\n=== FINAL RESULT ===")
+          print(json.dumps(result, indent=2))
+          PY
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: cms-2024-ccm-adoption
+          path: |
+            cms_2024_ccm_adoption.json
+            cms_2024_ccm_adoption.csv
