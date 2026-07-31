@@ -1,0 +1,40 @@
+name: CMS 2024 CCM adoption PR
+
+on:
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --upgrade requests
+      - name: Extract and run analysis script
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          text = Path('.github/workflows/cms-ccm-analysis.yml').read_text()
+          marker_start = "          python - <<'PY'\n"
+          marker_end = "\n          PY\n"
+          start = text.index(marker_start) + len(marker_start)
+          end = text.index(marker_end, start)
+          script = textwrap.dedent(text[start:end])
+          Path('/tmp/cms_ccm_analysis.py').write_text(script)
+          PY
+          python /tmp/cms_ccm_analysis.py
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: cms-2024-ccm-adoption
+          path: |
+            cms_2024_ccm_adoption.json
+            cms_2024_ccm_adoption.csv
